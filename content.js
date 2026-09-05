@@ -120,32 +120,25 @@ async function startCrawl() {
 }
 
 function getJobListContainer() {
-    return [...document.querySelectorAll('div')].find(el =>
-        el.classList.contains('overflow-y-auto') &&
-        el.classList.contains('gap-4') &&
-        el.scrollHeight > el.clientHeight
-    ) || null;
+    // Tìm container chứa các item job ở cột bên trái
+    const candidates = [...document.querySelectorAll('div')].filter(el => {
+        const style = window.getComputedStyle(el);
+        const isScrollable = (style.overflowY === 'auto' || style.overflowY === 'scroll') && el.scrollHeight > el.clientHeight;
+        return isScrollable && el.clientHeight > 300 && el.getBoundingClientRect().left < window.innerWidth / 2;
+    });
+
+    if (candidates.length > 0) {
+        // Lấy container nằm sâu nhất chứa danh sách
+        return candidates.sort((a, b) => b.innerText.length - a.innerText.length)[0];
+    }
+    return document.querySelector('main') || document.documentElement;
 }
 
-async function wheelScroll(container, times = 22) {
-    const cardHeight = document.querySelector('div.group.mx-auto.flex.size-full.flex-col')?.offsetHeight || 120;
-    const rect = container.getBoundingClientRect();
-    const clientX = rect.left + rect.width / 2;
-    const clientY = rect.top + rect.height / 2;
-
-    container.dispatchEvent(new MouseEvent('mousemove', { clientX, clientY, bubbles: true }));
-    await wait(100);
-
+async function wheelScroll(container, times = 5) {
     for (let i = 0; i < times; i++) {
-        container.dispatchEvent(new WheelEvent('wheel', {
-            deltaY: cardHeight,
-            deltaMode: 0,
-            clientX,
-            clientY,
-            bubbles: true,
-            cancelable: true
-        }));
-        await wait(80);
+        container.scrollTop += 600;
+        container.dispatchEvent(new Event('scroll', { bubbles: true }));
+        await wait(250);
     }
 }
 
@@ -277,75 +270,118 @@ async function getShareLink(urlBefore) {
     }
 
 async function scrapeCurrentJobs(scrollNumber) {
-    if (scrollNumber === 1) await wait(800); // Đợi DOM ổn định ở lần đầu
+    if (scrollNumber === 1) await wait(1000);
 
-    const jobCards = document.querySelectorAll('div.group.mx-auto.flex.size-full.flex-col');
-    const keyword = document.title.split('|')[0].trim();
+    // 1. Chỉ gom các phần tử thuộc cột danh sách việc làm bên trái
+    const allElements = [...document.querySelectorAll('div, a')].filter(el => {
+        const rect = el.getBoundingClientRect();
+        // Cột danh sách nằm bên trái màn hình (< 45% chiều rộng)
+        return rect.left >= 0 && rect.right <= window.innerWidth * 0.45 && rect.height >= 70 && rect.height <= 180;
+    });
 
-    for (let card of jobCards) {
+    // 2. Định danh chính xác Job Card: Chứa nút bookmark SVG và ít nhất 3 dòng text
+    const jobCards = allElements.filter(el => {
+        const hasBookmark = el.querySelector('svg');
+        const text = el.innerText.trim();
+        const lines = text.split('\n').map(s => s.trim()).filter(Boolean);
+        return hasBookmark && lines.length >= 3 && !el.querySelector('input');
+    });
+
+    // Lọc bỏ thẻ cha/con trùng nhau
+    const uniqueCards = jobCards.filter((card, index) => 
+        !jobCards.some((other, otherIndex) => otherIndex !== index && other.contains(card))
+    );
+
+    log(`Tìm thấy ${uniqueCards.length} thẻ việc làm hợp lệ.`);
+
+    for (let card of uniqueCards) {
         if (!isCrawling) break;
 
         try {
-            // Thử nhiều selector để xử lý cả trạng thái active/inactive của card
-            const titleEl = card.querySelector('h3') || card.querySelector('h2') || card.querySelector('h4');
-            const companyEl = card.querySelector('span.text-left') ||
-                              card.querySelector('[class*="company"]') ||
-                              card.querySelector('div.text-secondary-300 span');
+            const rawLines = card.innerText.split('\n').map(t => t.trim()).filter(Boolean);
+            if (rawLines.length < 2) continue;
 
-            const jobTitle = titleEl ? titleEl.innerText.trim() : "N/A";
-            const jobCompany = companyEl ? companyEl.innerText.trim() : "N/A";
-            
-            await wait(2000)
-            
+            // Dòng 1 luôn là Title, Dòng 2 luôn là Company
+            const jobTitle = rawLines[0];
+            const jobCompany = rawLines[1];
 
-            // Bỏ qua nếu cả hai đều N/A (element không phải job card thực sự)
-            if (jobTitle === "N/A" && jobCompany === "N/A") continue;
+            // Bỏ qua nếu dính text điều hướng hoặc header
+            if (jobTitle.toLowerCase().includes('jobs') || jobTitle.includes('Found ') || jobCompany.toLowerCase().includes('relevant')) {
+                continue;
+            }
 
             const jobKey = `${jobTitle}-${jobCompany}`;
-
             if (existingKeys.has(jobKey)) continue;
 
-            // Xử lý Lương và Địa điểm từ các badge
-            let salary = "N/A";
             let location = "N/A";
-            const badges = card.querySelectorAll('div.bg-gray-50');
-            badges.forEach(badge => {
-                const text = badge.innerText.trim();
-                if (text.includes('$')) salary = text;
-                else if (badge.querySelector('p.text-left')) location = text;
-            });
+            let salary = "N/A";
+            let postedDate = "N/A";
 
-            // Click card để mở detail panel bên phải
-            const urlBefore = window.location.href;
-            
+            // 1. Bóc tách trực tiếp từ các dòng text của thẻ job card bên trái
+            for (let i = 2; i < rawLines.length; i++) {
+                const line = rawLines[i];
+                
+                // Bóc tách Lương
+                if (line.includes('$')) {
+                    salary = line.split('·')[0].trim();
+                }
+
+                // Bóc tách Ngày đăng: nhận diện chuỗi tương đối (ago, yesterday) hoặc ngày tuyệt đối
+                if (/\b(?:ago|yesterday|today|just now)\b/i.test(line) || /\d{1,2}\/\d{1,2}\/\d{4}/.test(line)) {
+                    // Tách nếu dòng có dấu chấm phân cách (ví dụ: "$159k/yr · 18 days ago")
+                    const parts = line.split('·');
+                    const foundDatePart = parts.find(p => /\b(?:ago|yesterday|today|just now)\b/i.test(p) || /\d{1,2}\/\d{1,2}\/\d{4}/.test(p));
+                    if (foundDatePart) {
+                        postedDate = foundDatePart.trim();
+                    }
+                } 
+                // Bóc tách Địa điểm
+                else if (location === "N/A" && !line.includes('$') && (line.includes(',') || /Remote|Person|Hybrid/i.test(line))) {
+                    location = line.trim();
+                }
+            }
+
+            // Click card để mở xem chi tiết (nếu cần lấy link chi tiết)
+            card.scrollIntoView({ block: 'nearest' });
             card.click();
-            await wait(2000); // Đợi detail panel load
+            await wait(1000);
 
-            // --- LOGIC MỚI CHO NGÀY BỊ GIẤU ---
-            // 1. Ép trạng thái Tooltip sang 'open' bằng MutationObserver
-            const observer = forceOpenDateTooltip();
-            
-            // 2. Đợi một chút để Portal/Tooltip kịp render nội dung vào DOM
-            await wait(1000); 
+            // 2. Chỉ kiểm tra panel chi tiết nếu trên card chưa có ngày
+            // QUAN TRỌNG: Chỉ quét trong vùng panel bên phải (> 45% màn hình), TUYỆT ĐỐI không quét document.body
+            if (postedDate === "N/A") {
+                const rightPanels = [...document.querySelectorAll('div, section, main')].filter(el => {
+                    const rect = el.getBoundingClientRect();
+                    return rect.left > window.innerWidth * 0.45 && rect.height > 200;
+                });
 
-            // 3. Lấy ngày đăng (Hàm getPostedDate lúc này sẽ tìm thấy data-state="open")
-            const postedDate = await getPostedDate();
+                for (const panel of rightPanels) {
+                    const match = panel.innerText.match(/(?:Updated|Posted)\s*(?:on)?\s*(\d{1,2}\/\d{1,2}\/\d{4})/i);
+                    if (match) {
+                        postedDate = match[1];
+                        break;
+                    }
+                }
+            }
 
-            // 4. Dọn dẹp: Ngắt observer để trả lại trạng thái tự nhiên cho UI
-            if (observer) observer.disconnect();
-            
-            const jobLink = await getShareLink(urlBefore);
+            // Lấy link ứng tuyển từ nút "Apply" ở góc trên bên phải
+            let jobLink = window.location.href;
+            const applyBtn = document.querySelector('button[data-testid*="apply" i], a[href*="/j/"], a[data-testid*="apply" i]');
+            if (applyBtn) {
+                const parentLink = applyBtn.closest('a');
+                if (parentLink && parentLink.href) {
+                    jobLink = parentLink.href;
+                }
+            }
 
             const job = {
-                key: jobKey,
-                title: jobTitle,
                 company: jobCompany,
-                location,
-                salary,
-                postedDate: postedDate,
+                title: jobTitle,
                 link: jobLink,
+                salary: salary,
+                postedDate: postedDate,
+                location: location,
                 page: scrollNumber,
-                keyword
+                keyword: document.title.split('|')[0].trim()
             };
 
             allJobs.push(job);
@@ -353,9 +389,9 @@ async function scrapeCurrentJobs(scrollNumber) {
             appendToTable(job);
             chrome.storage.local.set({ allJobs });
 
-            await randomDelay(1000, 1500);
+            await wait(500);
         } catch (e) {
-            console.error("Lỗi thẻ job:", e);
+            console.error("Lỗi parse card:", e);
         }
     }
 }
@@ -390,6 +426,17 @@ function exportCSV() {
 
 // Khởi tạo
 createPanel();
+
+let lastUrl = location.href;
+new MutationObserver(() => {
+    if (location.href !== lastUrl) {
+        lastUrl = location.href;
+        createPanel();
+    }
+    if (!document.querySelector("#indeed-crawler-panel")) {
+        createPanel();
+    }
+}).observe(document.body, { subtree: true, childList: true });
 
 // Khôi phục dữ liệu cũ nếu có
 chrome.storage.local.get(["allJobs", "maxPages"], data => {

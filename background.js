@@ -59,8 +59,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       try {
         const res = await fetch(request.url, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          mode: "no-cors",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
           body: JSON.stringify(request.payload)
         });
 

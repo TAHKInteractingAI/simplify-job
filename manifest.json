@@ -12,11 +12,11 @@
     "service_worker": "background.js"
   },
   "host_permissions": [
-    "https://*.Simplify.jobs/*"
+    "https://*.simplify.jobs/*"
   ],
   "content_scripts": [
     {
-      "matches": ["https://*.Simplify.jobs/jobs*"],
+      "matches": ["https://*.simplify.jobs/jobs*"],
       "js": ["content.js"],
       "css": ["styles.css"]
     }
